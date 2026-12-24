@@ -628,5 +628,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocess_cache_admission",
     "weight_cache_peer_source",
     "weight_cache_peer_from",
+    "weight_cache_enable_reshard",
 )
 # fmt: on

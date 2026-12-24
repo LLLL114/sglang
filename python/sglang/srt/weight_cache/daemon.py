@@ -428,7 +428,7 @@ class WeightCacheDaemon:
             cfg = resolving_view(server_args)
             source = cfg.weight_cache_peer_source
             token = cfg.weight_cache_peer_from
-            if source or token is not None:
+            if source or token is not None or cfg.weight_cache_enable_reshard:
                 from .peer.loader import validate_options
 
                 validate_options(cfg, spec, self.transport_name)
@@ -437,6 +437,7 @@ class WeightCacheDaemon:
                 spec.digest(include_rank=False),
                 load_format_identity(self.load_format),
                 source,
+                cfg.weight_cache_enable_reshard,
             )
             message = RankMessage(agree=msgspec.msgpack.encode(settings))
         except Exception as exc:
@@ -471,7 +472,9 @@ class WeightCacheDaemon:
             if token is not None:
                 from .peer.loader import load_from_source
 
-                self.peer_state = load_from_source(
+                self.model, self.peer_state = load_from_source(
+                    loader,
+                    model_config,
                     device_config,
                     spec,
                     token,
@@ -486,7 +489,12 @@ class WeightCacheDaemon:
                     from .peer.loader import Source
 
                     self.peer_source = Source(
-                        self._collect_state()[0], spec, self._sync_publication
+                        self._collect_state()[0],
+                        spec,
+                        self._sync_publication,
+                        layout_model=self.model
+                        if cfg.weight_cache_enable_reshard
+                        else None,
                     )
 
         elapsed = time.perf_counter() - tic

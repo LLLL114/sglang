@@ -260,7 +260,7 @@ def digest(gpu):
 
 
 @contextmanager
-def group(model, layout, gpus, log, env, timeout, token=None):
+def group(model, layout, gpus, log, env, timeout, token=None, *, enable_reshard=False):
     from sglang.srt.platforms import current_platform
 
     uuids = [current_platform.get_device_uuid(gpu) for gpu in gpus]
@@ -285,6 +285,8 @@ def group(model, layout, gpus, log, env, timeout, token=None):
             "--engine-info-bootstrap-port",
             str(port),
         ]
+        if enable_reshard:
+            command.append("--weight-cache-enable-reshard")
     proc = start(command, gpus, log, env)
     try:
         wait_ready(proc, uuids, env, timeout)
@@ -323,7 +325,13 @@ def run(args):
         ]:
             if (args.model / name).is_file():
                 shutil.copyfile(args.model / name, local / name)
-        cases = {"11": ["11"], "21": ["21"], "12": ["12"]}
+        cases = {"11": ["11", "21"], "21": ["21", "11", "41"], "41": ["21"]}
+        if args.large:
+            cases["41"].append("22")
+            cases["22"] = ["41"]
+        else:
+            cases["11"].append("12")
+            cases["12"] = ["12", "11"]
         smoke = "21" if args.large else "12"
 
         def run_group(layout, source=None, token=None):
@@ -332,17 +340,20 @@ def run(args):
             gpus = devices(layout, 0 if native else 4)
             model = args.model if native else local
             with group(
-                model, layout, gpus, out / (label + ".log"), env, args.timeout, token
+                model,
+                layout,
+                gpus,
+                out / (label + ".log"),
+                env,
+                args.timeout,
+                token,
+                enable_reshard=native,
             ) as ref:
                 for rank, gpu in enumerate(gpus):
                     stats = digest(gpu)
                     (out / f"{label}-{rank}.json").write_text(json.dumps(stats))
                 print("HASHED", label, flush=True)
-                if (
-                    layout == smoke
-                    and (native or source == smoke)
-                    and not args.no_smoke
-                ):
+                if layout == smoke and (native or source == "11") and not args.no_smoke:
                     reply = generate(
                         str(model),
                         layout,
@@ -364,7 +375,7 @@ def run(args):
         if not args.no_smoke:
             responses = [
                 json.loads((out / f"{prefix}-{smoke}-generation.json").read_text())
-                for prefix in ("native", smoke)
+                for prefix in ("native", "11")
             ]
             for a, b in zip(*responses, strict=True):
                 left, right = (v["meta_info"]["output_token_logprobs"] for v in (a, b))

@@ -33,6 +33,7 @@ class PeerPublication:
 
     publication_id: str
     manifest: bytes
+    layout: Optional[bytes] = None
 
 
 class EngineInfoBootstrapServer:
@@ -91,6 +92,7 @@ class EngineInfoBootstrapServer:
     def _mount_peer_routes(app, peer, admin_api_key):
         from sglang.srt.utils.auth import AuthLevel, decide_request_auth
 
+        @app.get("/peer/layout")
         @app.api_route("/peer/manifest", methods=["GET", "HEAD"])
         def read_peer(request: Request):
             decision = decide_request_auth(
@@ -109,8 +111,15 @@ class EngineInfoBootstrapServer:
             tag = f'"{peer.publication_id}"'
             if request.headers.get("if-match", tag) != tag:
                 raise HTTPException(status_code=412, detail="Peer publication changed")
+            data = (
+                peer.layout if request.url.path.endswith("/layout") else peer.manifest
+            )
+            if data is None:
+                raise HTTPException(
+                    status_code=404, detail="Peer has no logical layout"
+                )
             return Response(
-                b"" if request.method == "HEAD" else peer.manifest,
+                b"" if request.method == "HEAD" else data,
                 media_type="application/msgpack",
                 headers={"ETag": tag, "Cache-Control": "no-store"},
             )

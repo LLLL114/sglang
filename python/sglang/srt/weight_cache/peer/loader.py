@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 class PeerManifest(msgspec.Struct, frozen=True):
     spec: LoadSpec
     shards: tuple[mooncake.Shard, ...]
+    has_layout: bool = False
 
 
 def _parse_source(url):
@@ -47,6 +48,10 @@ def _parse_source(url):
 
 
 def validate_options(cfg, spec, transport):
+    if cfg.weight_cache_enable_reshard and not cfg.weight_cache_peer_source:
+        raise ValueError(
+            "--weight-cache-enable-reshard requires --weight-cache-peer-source"
+        )
     if cfg.weight_cache_peer_from is not None:
         _parse_source(cfg.weight_cache_peer_from)
         if cfg.weight_cache_peer_source:
@@ -81,21 +86,29 @@ def validate_options(cfg, spec, transport):
         )
 
 
-def check_compatible(source, target):
+def check_compatible(source, target) -> bool:
+    """Reject incompatible specs and report whether the topology differs."""
     # Both ranks independently resolve the same model class, HF config, dtype,
     # kernel choices and environment. The target pins the source publication
     # rather than trusting a local copy of its files.
     differences = load_spec_mismatches(
         msgspec.to_builtins(source), msgspec.to_builtins(target)
     )
-    unexpected = differences.keys() - {
-        "checkpoint_id",
-        "weight_files",
-        "tp_rank",
-        "pp_rank",
-    }
+    topology = {"tp_size", "pp_size", "pp_layer_partition"}
+    unexpected = (
+        differences.keys()
+        - topology
+        - {
+            "checkpoint_id",
+            "weight_files",
+            "tp_rank",
+            "pp_rank",
+        }
+    )
     if unexpected:
         raise ValueError(f"incompatible peer specs: {sorted(unexpected)}")
+
+    return bool(differences.keys() & topology)
 
 
 def _gather(state, spec, endpoint, sync):
@@ -117,10 +130,17 @@ def _gather(state, spec, endpoint, sync):
 class Source:
     """One registration per daemon lifetime. Rank zero serves the complete group."""
 
-    def __init__(self, state, spec, sync):
+    def __init__(self, state, spec, sync, *, layout_model=None):
         self.engine, endpoint = mooncake.create_engine()
         self.shards = _gather(state, spec, endpoint, sync)
         local = self.shards[spec.pp_rank * spec.tp_size + spec.tp_rank]
+        self.layout = None
+        if layout_model is not None:
+            from .reshard import gather_layout
+
+            logical = gather_layout(layout_model, spec, endpoint, sync, target=False)
+            if spec.tp_rank == spec.pp_rank == 0:
+                self.layout = msgspec.msgpack.encode(logical)
         self.ranges = mooncake.register(self.engine, local.tensors)
         self.spec = spec
 
@@ -133,11 +153,13 @@ class Source:
         from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
         port = cfg.engine_info_bootstrap_port
-        manifest = msgspec.msgpack.encode(PeerManifest(self.spec, tuple(self.shards)))
+        manifest = msgspec.msgpack.encode(
+            PeerManifest(self.spec, tuple(self.shards), self.layout is not None)
+        )
         server = EngineInfoBootstrapServer(
             cfg.host,
             port,
-            peer=PeerPublication(publication_id, manifest),
+            peer=PeerPublication(publication_id, manifest, self.layout),
             admin_api_key=cfg.admin_api_key or envs.SGLANG_ADMIN_API_KEY.get(),
         )
         try:
@@ -158,7 +180,7 @@ class Source:
             self.engine.unregister_memory(address)
 
 
-def _fetch(url, timeout, *, expected="", method="GET"):
+def _fetch(url, timeout, *, expected="", method="GET", section="manifest"):
     from sglang.srt.runtime_context import get_serving
     from sglang.srt.utils.auth import admin_auth_headers
 
@@ -170,7 +192,7 @@ def _fetch(url, timeout, *, expected="", method="GET"):
         session.trust_env = False
         with session.request(
             method,
-            base + "/peer/manifest",
+            base + "/peer/" + section,
             timeout=timeout,
             headers=headers,
             allow_redirects=False,
@@ -189,12 +211,14 @@ def _fetch(url, timeout, *, expected="", method="GET"):
             return match[1], reply.content
 
 
-def _lookup(url, timeout, spec, sync):
+def _lookup(url, timeout, spec, sync, *, section="manifest", expected=""):
     # One HTTP request per target group. All ranks plan against the same bytes.
     message = RankMessage()
     if spec.tp_rank == spec.pp_rank == 0:
         try:
-            publication, payload = _fetch(url, timeout)
+            publication, payload = _fetch(
+                url, timeout, section=section, expected=expected
+            )
             message = RankMessage(
                 payload=msgspec.msgpack.encode((publication, payload))
             )
@@ -204,8 +228,7 @@ def _lookup(url, timeout, spec, sync):
     publication, payload = msgspec.msgpack.decode(
         leader.payload, type=tuple[str, bytes]
     )
-    manifest = msgspec.msgpack.decode(payload, type=PeerManifest)
-    return publication, manifest.spec, manifest.shards
+    return publication, payload
 
 
 def _validate_group(shards, spec, local_uuid):
@@ -218,11 +241,17 @@ def _validate_group(shards, spec, local_uuid):
         raise ValueError("source and target GPUs must be distinct")
 
 
-def load_from_source(device_config, spec, token, timeout, sync):
+def load_from_source(loader, model_config, device_config, spec, token, timeout, sync):
     """Agree on the source before allocation and on the plan before reads."""
     try:
-        publication, remote, sources = _lookup(token, timeout, spec, sync)
-        check_compatible(remote, spec)
+        publication, data = _lookup(token, timeout, spec, sync)
+        manifest = msgspec.msgpack.decode(data, type=PeerManifest)
+        remote, sources = manifest.spec, manifest.shards
+        reshard = check_compatible(remote, spec)
+        if reshard and not manifest.has_layout:
+            raise ValueError(
+                "layout mismatch: start the source with --weight-cache-enable-reshard"
+            )
         _validate_group(
             sources,
             remote,
@@ -234,18 +263,43 @@ def load_from_source(device_config, spec, token, timeout, sync):
         message = RankMessage(error=repr(exc))
     sync(message)
 
+    rank = spec.pp_rank * spec.tp_size + spec.tp_rank
+    model = state = None
+    if reshard:
+        from sglang.srt.model_loader.loader import DefaultModelLoader
+
+        from . import reshard as planner
+
+        if type(loader) is not DefaultModelLoader:
+            raise ValueError("reshard requires DefaultModelLoader")
+        _, payload = _lookup(
+            token, timeout, spec, sync, section="layout", expected=publication
+        )
+        layouts = planner.decode_layout(payload, sources)
+        model = loader.construct_model(
+            model_config=model_config, device_config=device_config
+        ).eval()
+        targets = planner.gather_layout(model, spec, endpoint, sync, target=True)
+
     ranges = ()
     try:
         try:
-            source = sources[spec.pp_rank * spec.tp_size + spec.tp_rank]
-            state = mooncake.allocate_mirror(source.tensors, device_config.device)
-            ranges = mooncake.register(engine, mooncake.describe_tensors(state))
+            if reshard:
+                ranges = mooncake.register(engine, targets[rank].regions)
+                prepared = planner.plan(layouts, targets, remote, spec, publication)
+            else:
+                source = sources[rank]
+                state = mooncake.allocate_mirror(source.tensors, device_config.device)
+                ranges = mooncake.register(engine, mooncake.describe_tensors(state))
             message = RankMessage()
         except Exception as exc:
             message = RankMessage(error=repr(exc))
         sync(message)
         try:
-            mooncake.copy_shard(engine, source, state)
+            if reshard:
+                planner.execute(engine, prepared)
+            else:
+                mooncake.copy_shard(engine, source, state)
             torch.cuda.synchronize()
             message = RankMessage()
         except Exception as exc:
@@ -262,4 +316,4 @@ def load_from_source(device_config, spec, token, timeout, sync):
     finally:
         for address, _ in reversed(ranges):
             engine.unregister_memory(address)
-    return state
+    return model, state

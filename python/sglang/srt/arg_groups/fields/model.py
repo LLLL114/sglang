@@ -539,6 +539,12 @@ class Model(msgspec.Struct):
             "Only model configuration and tokenizer files are needed at the target."
         ),
     ] = None
+    weight_cache_enable_reshard: A[
+        bool,
+        Arg(
+            help="Also publish logical TP/PP regions on a peer source. Required when the target layout differs."
+        ),
+    ] = False
     weight_cache_transport: A[
         str,
         Arg(

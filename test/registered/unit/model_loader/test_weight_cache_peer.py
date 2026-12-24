@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contracts for checkpoint-free peer loading."""
+"""CPU contracts for checkpoint-free dense weight reshard."""
 
 import ctypes
+import importlib.util
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,10 +11,16 @@ import msgspec
 import torch
 
 from sglang.srt.weight_cache import config
-from sglang.srt.weight_cache.peer import loader, mooncake
+from sglang.srt.weight_cache.peer import loader, mooncake, reshard
+from sglang.srt.weight_cache.peer.layout import describe
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+HAS_RESHARD = all(
+    importlib.util.find_spec(name) is not None
+    for name in ("mooncake", "mooncake.reshard", "mooncake.reshard.weight")
+)
 
 
 class HostCopy:
@@ -21,6 +28,63 @@ class HostCopy:
         for dst, src, n in zip(targets, sources, sizes, strict=True):
             ctypes.memmove(dst, src, n)
         return 0
+
+
+def native_layer(tp, rank, kind):
+    from sglang.srt.layers.linear import QKVParallelLinear
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+    from sglang.srt.models.qwen3 import Qwen3ForCausalLM
+
+    group = SimpleNamespace(rank_in_group=rank, world_size=tp)
+    model = Qwen3ForCausalLM.__new__(Qwen3ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.quant_config = None
+    model.config = SimpleNamespace(tie_word_embeddings=True)
+    with (
+        patch("sglang.srt.layers.linear._resolve_linear_group", return_value=group),
+        patch(
+            "sglang.srt.layers.vocab_parallel_embedding._resolve_linear_group",
+            return_value=group,
+        ),
+        patch(
+            "sglang.srt.layers.vocab_parallel_embedding.get_parallel",
+            return_value=SimpleNamespace(tp_rank=rank, tp_size=tp),
+        ),
+    ):
+        if kind == "qkv":
+            model.proj = QKVParallelLinear(
+                4, 2, 8, 2, bias=False, params_dtype=torch.bfloat16
+            )
+        else:
+            model.proj = VocabParallelEmbedding(
+                65, 4, padding_size=128, params_dtype=torch.bfloat16
+            )
+            model.lm_head = model.proj
+    model.proj.weight.data.fill_(-1)
+    return model
+
+
+def load(model, kind):
+    weight = model.proj.weight
+    if kind == "qkv":
+        for i, (key, rows) in enumerate((("q", 16), ("k", 4), ("v", 4))):
+            value = torch.arange(rows * 4).reshape(rows, 4) + i * 64
+            weight.weight_loader(weight, value.bfloat16(), key)
+    else:
+        weight.weight_loader(weight, torch.arange(260).view(65, 4).bfloat16())
+
+
+def shards(models, prefix, *, target=False):
+    return tuple(
+        reshard.LayoutShard(
+            f"{prefix}-{i}",
+            f"host:{i + 1}",
+            0,
+            i,
+            describe(m, initialize_padding=target),
+        )
+        for i, m in enumerate(models)
+    )
 
 
 def spec(tp, rank=0):
@@ -40,7 +104,7 @@ class TestPeer(unittest.TestCase):
             model.weight_cache_peer_from = "other"
             self.assertEqual(config._weight_files(None), "peer:other")
 
-    def test_only_locator_and_local_rank_can_differ(self):
+    def test_only_topology_and_locator_can_differ(self):
         source = dict(
             checkpoint_id="original",
             weight_files="digest",
@@ -53,10 +117,16 @@ class TestPeer(unittest.TestCase):
             source,
             checkpoint_id="metadata-only",
             weight_files="peer:token",
+            tp_size=2,
+            pp_size=1,
         )
-        loader.check_compatible(source, target)
-        with self.assertRaisesRegex(ValueError, "tp_size"):
-            loader.check_compatible(source, dict(target, tp_size=2))
+        self.assertTrue(loader.check_compatible(source, target))
+        self.assertFalse(
+            loader.check_compatible(source, dict(target, tp_size=1, pp_size=2))
+        )
+        self.assertTrue(
+            loader.check_compatible(source, dict(source, pp_layer_partition="1,3"))
+        )
         for key in ("dtype", "hf_config_hash"):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 loader.check_compatible(source, dict(target, **{key: "different"}))
@@ -182,3 +252,174 @@ class TestPeer(unittest.TestCase):
         with patch.object(HostCopy, "batch_transfer_sync_read", return_value=-1):
             with self.assertRaisesRegex(RuntimeError, "peer copy failed"):
                 mooncake.copy_shard(HostCopy(), peer, state)
+
+    def test_same_layout_uses_matching_rank_without_a_model_or_planner(self):
+        class Spec(msgspec.Struct):
+            tp_rank: int
+            tp_size: int = 2
+            pp_rank: int = 0
+            pp_size: int = 1
+
+            def digest(self, *, include_rank):
+                return "one-publication"
+
+        weights = [torch.tensor([i], dtype=torch.float32) for i in range(2)]
+        sources = tuple(
+            mooncake.Shard(
+                f"src{i}", "peer", 0, i, mooncake.describe_tensors({"w": (w, True)})
+            )
+            for i, w in enumerate(weights)
+        )
+
+        def sync(message):
+            self.assertIsNone(message.error)
+
+        with (
+            patch.object(loader, "_lookup", return_value=("1" * 32, b"physical")),
+            patch.object(
+                loader.msgspec.msgpack,
+                "decode",
+                return_value=SimpleNamespace(
+                    spec=Spec(0), shards=sources, has_layout=False
+                ),
+            ),
+            patch.object(
+                loader, "current_platform", get_device_uuid=lambda i: "target"
+            ),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "synchronize"),
+            patch.object(mooncake, "create_engine", return_value=(HostCopy(), "host")),
+            patch.object(mooncake, "register", return_value=()),
+            patch.object(
+                reshard, "plan", side_effect=AssertionError("unexpected planner")
+            ),
+        ):
+            model, state = loader.load_from_source(
+                None, None, SimpleNamespace(device="cpu"), Spec(1), "token", 1, sync
+            )
+        self.assertIsNone(model)
+        self.assertTrue(torch.equal(state["w"][0], weights[1]))
+
+    def test_source_only_option(self):
+        cfg = SimpleNamespace(
+            weight_cache_enable_reshard=True, weight_cache_peer_source=False
+        )
+        with self.assertRaisesRegex(ValueError, "requires --weight-cache-peer-source"):
+            loader.validate_options(cfg, None, "torch_ipc")
+
+    def test_layout_requires_matching_publication(self):
+        from sglang.srt.entrypoints.engine_info_bootstrap_server import PeerPublication
+
+        url = self._bootstrap(
+            PeerPublication("a" * 32, b"physical", b"logical"), "secret"
+        )
+        with patch("sglang.srt.runtime_context.get_serving") as serving:
+            serving.return_value.admin_api_key = "secret"
+            version, physical = loader._fetch(url, 2)
+            self.assertEqual(physical, b"physical")
+            self.assertEqual(
+                loader._fetch(url, 2, section="layout", expected=version)[1], b"logical"
+            )
+            with self.assertRaisesRegex(RuntimeError, "publication changed"):
+                loader._fetch(url, 2, section="layout", expected="b" * 32)
+
+    def test_unpublished_layout_fails_before_registration(self):
+        class Spec(msgspec.Struct):
+            tp_size: int
+            tp_rank: int = 0
+            pp_size: int = 1
+            pp_rank: int = 0
+
+        def sync(message):
+            if message.error:
+                raise RuntimeError(message.error)
+
+        with (
+            patch.object(loader, "_lookup", return_value=("a" * 32, b"physical")),
+            patch.object(
+                loader.msgspec.msgpack,
+                "decode",
+                return_value=SimpleNamespace(spec=Spec(1), shards=(), has_layout=False),
+            ),
+            patch.object(
+                mooncake,
+                "create_engine",
+                side_effect=AssertionError("unexpected engine"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "--weight-cache-enable-reshard"),
+        ):
+            loader.load_from_source(
+                None, None, None, Spec(2), "http://host:6789", 1, sync
+            )
+
+    def test_layout_binding(self):
+        model = native_layer(1, 0, "qkv")
+        logical = shards([model], "src")[0]
+        tensors = mooncake.describe_tensors({"w": (model.proj.weight, True)})
+        source = mooncake.Shard(logical.uuid, logical.endpoint, 0, 0, tensors)
+        encoded = msgspec.msgpack.encode([logical])
+        self.assertEqual(reshard.decode_layout(encoded, [source]), (logical,))
+        with self.assertRaisesRegex(ValueError, "does not belong"):
+            reshard.decode_layout(
+                encoded, [msgspec.structs.replace(source, endpoint="other")]
+            )
+        buf = msgspec.structs.replace(tensors[0], is_param=False)
+        with self.assertRaisesRegex(ValueError, "outside published parameter"):
+            reshard.decode_layout(
+                encoded, [msgspec.structs.replace(source, tensors=(buf,))]
+            )
+
+    def test_unknown_weight(self):
+        model = native_layer(1, 0, "qkv")
+        model.extra = torch.nn.Parameter(torch.empty(2))
+        with self.assertRaisesRegex(ValueError, "uncovered weight: extra"):
+            describe(model)
+
+    def test_padding_and_alias(self):
+        model = native_layer(2, 1, "vocab")
+        regions = describe(model, initialize_padding=True)
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0].origin, (64, 0))
+        self.assertEqual(regions[0].local, (1, 4))
+        self.assertEqual(model.lm_head.weight[1:].count_nonzero(), 0)
+        self.assertTrue((model.lm_head.weight[0] == -1).all())
+
+    @unittest.skipUnless(HAS_RESHARD, "requires mooncake.reshard.weight")
+    def test_native_loaders(self):
+        for kind, a, b in [
+            ("qkv", 1, 4),
+            ("qkv", 4, 2),
+            ("qkv", 4, 1),
+            ("vocab", 1, 2),
+            ("vocab", 2, 1),
+        ]:
+            with self.subTest(kind=kind, source=a, target=b):
+                sources = [native_layer(a, i, kind) for i in range(a)]
+                targets = [native_layer(b, i, kind) for i in range(b)]
+                for model in sources:
+                    load(model, kind)
+                source = shards(sources, "src")
+                target = shards(targets, "dst", target=True)
+                for i, m in enumerate(targets):
+                    prepared = reshard.plan(source, target, spec(a), spec(b, i), "v1")
+                    reshard.execute(HostCopy(), prepared)
+                    ref = native_layer(b, i, kind)
+                    load(ref, kind)
+                    self.assertTrue(torch.equal(m.proj.weight, ref.proj.weight))
+
+    @unittest.skipUnless(HAS_RESHARD, "requires mooncake.reshard.weight")
+    def test_invalid_layout_before_io(self):
+        models = [native_layer(1, 0, "qkv"), native_layer(1, 0, "qkv")]
+        source = shards(models[:1], "src")
+        target = shards(models[1:], "dst")
+        with self.assertRaisesRegex(ValueError, "devices overlap"):
+            reshard.plan(source, source, spec(1), spec(1), "v")
+        bad = msgspec.structs.replace(target[0], regions=target[0].regions[1:])
+        with self.assertRaisesRegex(ValueError, "inventories"):
+            reshard.plan(source, (bad,), spec(1), spec(1), "v")
+        first = msgspec.structs.replace(target[0].regions[0], origin=(99, 0))
+        bad = msgspec.structs.replace(
+            target[0], regions=(first, *target[0].regions[1:])
+        )
+        with self.assertRaisesRegex(ValueError, "bounds|exceed|outside"):
+            reshard.plan(source, (bad,), spec(1), spec(1), "v")

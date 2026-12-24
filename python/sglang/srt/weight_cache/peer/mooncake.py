@@ -7,7 +7,7 @@ import logging
 from bisect import bisect_right
 from collections.abc import Sequence
 from math import prod
-from typing import Any
+from typing import Any, Protocol
 
 import msgspec
 import torch
@@ -57,9 +57,16 @@ def create_engine():
     return engine, NetworkAddress(host, engine.get_rpc_port()).to_host_port_str()
 
 
+class ByteRange(Protocol):
+    @property
+    def address(self) -> int: ...
+    @property
+    def nbytes(self) -> int: ...
+
+
 def register(
     transfer_engine: Any,
-    fragments: Sequence[TensorInfo],
+    fragments: Sequence[ByteRange],
 ) -> tuple[tuple[int, int], ...]:
     """Register full CUDA allocator regions owning manifest fragments.
 
