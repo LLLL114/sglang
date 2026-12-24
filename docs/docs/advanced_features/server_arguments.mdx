@@ -220,8 +220,53 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
+    <tr>
+      <td>`--weight-cache-peer-source`</td>
+      <td>Publish immutable weights through EngineInfoBootstrapServer and Mooncake. Rank zero prints the source identifier. Keep the source alive until the target daemons are ready.</td>
+      <td>`False`</td>
+      <td>bool flag</td>
+    </tr>
+    <tr>
+      <td>`--weight-cache-peer-from`</td>
+      <td>Use the same bootstrap URL on the target daemon and its IPC clients. The target model directory needs matching configuration and tokenizer files only. A missing daemon or mismatched publication fails the load.</td>
+      <td>`None`</td>
+      <td>`http[s]://host:port[/publication]`</td>
+    </tr>
 </tbody>
 </table>
+
+### Fork a dense weight cache with the same TP and PP layout
+
+Use disjoint CUDA GPUs on the same or different hosts, unquantized BF16 Qwen3 dense, and a
+Mooncake TransferEngine with a suitable transfer protocol. The target copies each
+source rank into private storage without constructing a model.
+Each daemon group runs on one host. Use separate shells and set `SOURCE` on
+the target to the pinned URL printed by source rank zero. A base URL such as
+`http://127.0.0.1:6789` selects the active publication when the target loads.
+A pinned URL also rejects a different publication after a source restart.
+
+For two hosts, set `--host` on the source to a reachable address and configure
+the same `SGLANG_ADMIN_API_KEY` on both daemons. Use a trusted private network
+or a TLS proxy for the bootstrap and make the Mooncake TCP or RDMA endpoints
+of every source rank reachable. The key protects the bootstrap requests.
+Set `--engine-info-bootstrap-port` to a distinct port for each source on a host.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python -m sglang.srt.weight_cache.daemon \
+  --model-path /models/qwen3 --dtype bfloat16 --tp-size 2 --weight-cache-transport torch_ipc \
+  --weight-cache-peer-source --engine-info-bootstrap-port 6789
+
+CUDA_VISIBLE_DEVICES=2,3 python -m sglang.srt.weight_cache.daemon \
+  --model-path /config/qwen3 --dtype bfloat16 --tp-size 2 \
+  --weight-cache-transport torch_ipc --weight-cache-peer-from "$SOURCE"
+
+CUDA_VISIBLE_DEVICES=2,3 python -m sglang.launch_server \
+  --model-path /config/qwen3 --dtype bfloat16 --tp-size 2 \
+  --weight-cache-mode client --weight-cache-peer-from "$SOURCE"
+```
+
+The target owns its copy. After publication the source can exit.
+Keep the target daemon running for the lifetime of its IPC clients.
 
 ## HTTP server
 

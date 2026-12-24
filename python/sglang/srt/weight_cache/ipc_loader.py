@@ -126,6 +126,12 @@ class WeightCacheModelLoader(BaseModelLoader):
         group = resolve_load_group(self.load_config.load_group)
         prepared = self._prepare_load(group, model_config, device_config)
         if prepared is None:
+            from sglang.srt.runtime_context import get_model
+
+            if get_model().weight_cache_peer_from is not None:
+                raise RuntimeError(
+                    "Peer target daemon unavailable; refusing checkpoint fallback"
+                )
             if self.weight_cache_mode == "daemon":
                 raise RuntimeError(
                     f"[WeightCacheModelLoader] Weight cache daemon not available at "

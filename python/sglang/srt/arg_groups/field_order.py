@@ -626,5 +626,7 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_ep_layout",
     "disable_flash_rebalance",
     "mm_preprocess_cache_admission",
+    "weight_cache_peer_source",
+    "weight_cache_peer_from",
 )
 # fmt: on

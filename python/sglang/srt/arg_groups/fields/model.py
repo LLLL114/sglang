@@ -525,6 +525,20 @@ class Model(msgspec.Struct):
             help="Timeout in seconds for weight cache daemon readiness (default: 1800).",
         ),
     ] = 1800
+    weight_cache_peer_source: A[
+        bool,
+        Arg(
+            help="Expose this immutable weight cache daemon as a Mooncake peer source on --host and --engine-info-bootstrap-port."
+        ),
+    ] = False
+    weight_cache_peer_from: A[
+        Optional[str],
+        Arg(
+            help="Load from a peer bootstrap URL (http[s]://host:port[/publication]). "
+            "Use the same URL on the target daemon and its IPC clients. "
+            "Only model configuration and tokenizer files are needed at the target."
+        ),
+    ] = None
     weight_cache_transport: A[
         str,
         Arg(

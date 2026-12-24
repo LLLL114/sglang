@@ -123,6 +123,10 @@ def _weight_files(model_config: ModelConfig) -> str:
     """weight_files_of the checkpoint the loader reads (model_config's) with
     this process's --load-format. An engine loading over the weight cache
     stands for the disk load it replaces."""
+    # A fork is pinned to an immutable publication. Neither the target daemon
+    # nor a subsequent IPC client should enumerate local checkpoint files.
+    if (source := get_model().weight_cache_peer_from) is not None:
+        return "peer:" + source
     return weight_files_of(
         model_config.model_path, model_config.revision, get_model().load_format
     )

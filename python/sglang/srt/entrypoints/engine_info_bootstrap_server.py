@@ -14,15 +14,25 @@
 
 import logging
 import threading
+import time
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse
 
 from sglang.srt.observability.trace import fastapi_telemetry_disabled_kwargs
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PeerPublication:
+    """An immutable, complete group published by a weight cache owner."""
+
+    publication_id: str
+    manifest: bytes
 
 
 class EngineInfoBootstrapServer:
@@ -36,7 +46,14 @@ class EngineInfoBootstrapServer:
     Currently supports transfer engine memory registration info.
     """
 
-    def __init__(self, host: str, port: int):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        peer: Optional[PeerPublication] = None,
+        admin_api_key: Optional[str] = None,
+    ):
         self.host = host
         self.port = port
 
@@ -50,6 +67,67 @@ class EngineInfoBootstrapServer:
         def health():
             return PlainTextResponse("OK")
 
+        if peer is None:
+            self._mount_engine_routes(app)
+        else:
+            # A daemon publishes one group in-process. Never accept network
+            # registrations or expose the legacy rank table on this listener.
+            if not admin_api_key and host not in ("127.0.0.1", "::1", "localhost"):
+                raise ValueError(
+                    "A non-loopback peer bootstrap requires --admin-api-key"
+                )
+            self._mount_peer_routes(app, peer, admin_api_key)
+
+        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(
+            target=self._server.run,
+            daemon=True,
+        )
+        self._thread.start()
+        logger.info(f"EngineInfoBootstrapServer started on {host}:{port}")
+
+    @staticmethod
+    def _mount_peer_routes(app, peer, admin_api_key):
+        from sglang.srt.utils.auth import AuthLevel, decide_request_auth
+
+        @app.api_route("/peer/manifest", methods=["GET", "HEAD"])
+        def read_peer(request: Request):
+            decision = decide_request_auth(
+                method=request.method,
+                path=request.url.path,
+                authorization_header=request.headers.get("authorization"),
+                api_key=None,
+                admin_api_key=admin_api_key,
+                auth_level=AuthLevel.ADMIN_OPTIONAL,
+            )
+            if not decision.allowed:
+                raise HTTPException(
+                    status_code=decision.error_status_code,
+                    detail="Peer authentication required",
+                )
+            tag = f'"{peer.publication_id}"'
+            if request.headers.get("if-match", tag) != tag:
+                raise HTTPException(status_code=412, detail="Peer publication changed")
+            return Response(
+                b"" if request.method == "HEAD" else peer.manifest,
+                media_type="application/msgpack",
+                headers={"ETag": tag, "Cache-Control": "no-store"},
+            )
+
+    def wait_ready(self, timeout: float) -> None:
+        """Do not announce a daemon whose bootstrap failed to bind."""
+        deadline = time.monotonic() + timeout
+        while not self._server.started:
+            if not self._thread.is_alive():
+                raise RuntimeError(
+                    f"Failed to start bootstrap on {self.host}:{self.port}"
+                )
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Peer bootstrap startup timed out")
+            self._thread.join(timeout=0.02)
+
+    def _mount_engine_routes(self, app):
         @app.put("/register_transfer_engine_info")
         def register_transfer_engine_info(data: dict):
             try:
@@ -88,15 +166,6 @@ class EngineInfoBootstrapServer:
                 )
 
             return {"rank": rank, "remote_instance_transfer_engine_info": list(info)}
-
-        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
-        self._server = uvicorn.Server(config)
-        self._thread = threading.Thread(
-            target=self._server.run,
-            daemon=True,
-        )
-        self._thread.start()
-        logger.info(f"EngineInfoBootstrapServer started on {host}:{port}")
 
     def close(self):
         self._server.should_exit = True

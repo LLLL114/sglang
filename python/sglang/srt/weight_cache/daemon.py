@@ -198,6 +198,8 @@ class WeightCacheDaemon:
     """
 
     publication_id: Optional[str] = None
+    peer_source = None
+    peer_state = None
 
     def __init__(
         self,
@@ -423,10 +425,18 @@ class WeightCacheDaemon:
                 checkpoint_id=path_checkpoint_id(),
                 device=torch.device(current_platform.device_type, self.gpu_id),
             )
+            cfg = resolving_view(server_args)
+            source = cfg.weight_cache_peer_source
+            token = cfg.weight_cache_peer_from
+            if source or token is not None:
+                from .peer.loader import validate_options
+
+                validate_options(cfg, spec, self.transport_name)
             # Two formats can select the same files but use different collectives.
             settings = (
                 spec.digest(include_rank=False),
                 load_format_identity(self.load_format),
+                source,
             )
             message = RankMessage(agree=msgspec.msgpack.encode(settings))
         except Exception as exc:
@@ -445,10 +455,8 @@ class WeightCacheDaemon:
             tp_rank=self.tp_rank,
         )
 
-        logger.info(
-            f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
-            f"Loading model from disk: {self.model_path}"
-        )
+        origin = "peer source" if token is not None else "disk"
+        logger.info("Loading model from %s: %s", origin, self.model_path)
         tic = time.perf_counter()
 
         # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
@@ -459,15 +467,32 @@ class WeightCacheDaemon:
         shared_experts = resolve_model_shared_experts(model_config, load_config)
         loader = get_model_loader(load_config=load_config, model_config=model_config)
         with get_model().override(shared_experts=shared_experts):
-            self.model = loader.load_model(
-                model_config=model_config,
-                device_config=DeviceConfig(current_platform.device_type, self.gpu_id),
-            )
+            device_config = DeviceConfig(current_platform.device_type, self.gpu_id)
+            if token is not None:
+                from .peer.loader import load_from_source
+
+                self.peer_state = load_from_source(
+                    device_config,
+                    spec,
+                    token,
+                    cfg.weight_cache_timeout,
+                    self._sync_publication,
+                )
+            else:
+                self.model = loader.load_model(
+                    model_config=model_config, device_config=device_config
+                )
+                if source:
+                    from .peer.loader import Source
+
+                    self.peer_source = Source(
+                        self._collect_state()[0], spec, self._sync_publication
+                    )
 
         elapsed = time.perf_counter() - tic
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
-            f"Model loaded from disk in {elapsed:.2f}s"
+            f"Model loaded from {origin} in {elapsed:.2f}s"
         )
 
         return spec, memory_before_load
@@ -554,10 +579,7 @@ class WeightCacheDaemon:
                         f"engine itself), or use --weight-cache-transport vmm_fd."
                     )
 
-    def _export_state(self, *, preserve_aiter_shuffle=False):
-        """Export model state entries through the selected transport backend."""
-        self.state_entries.clear()
-
+    def _collect_state(self, *, preserve_aiter_shuffle=False):
         # remove_duplicate=False so tied weights are recognized as parameters
         # under every name. state_dict() below emits both tied keys, and with the
         # deduped set the duplicate would be mis-registered as a buffer, not a
@@ -590,6 +612,20 @@ class WeightCacheDaemon:
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
 
+        return state_tensors, param_flags, non_persistent_count
+
+    def _export_state(self, *, preserve_aiter_shuffle=False):
+        """Export model state entries through the selected transport backend."""
+        self.state_entries.clear()
+
+        if self.peer_state is not None:
+            # The receiving daemon owns these tensors until shutdown. The IPC
+            # backend consumes the same state it would get from a loaded model.
+            self.state_entries = self.transport_backend.prepare_export(self.peer_state)
+            return
+        state_tensors, param_flags, non_persistent_count = self._collect_state(
+            preserve_aiter_shuffle=preserve_aiter_shuffle
+        )
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
             # the model, so release its object graph before moving any bytes.
@@ -815,10 +851,14 @@ class WeightCacheDaemon:
         """Release GPU memory and clean up."""
         if dist.is_initialized():
             dist.destroy_process_group()
+        if self.peer_source is not None:
+            self.peer_source.close()
+            self.peer_source = None
         if self.model is not None:
             del self.model
             self.model = None
         self.state_entries.clear()
+        self.peer_state = None
         if self.transport_backend is not None:
             # Release any model references before closing transport resources.
             self.transport_backend.close()
@@ -863,7 +903,19 @@ def run_weight_cache_daemon(
         # Destruction itself can wait for peers. Exit immediately on failure.
         daemon.release_nccl_communicators()
         daemon._sync_publication(RankMessage())
-    daemon.serve()
+    bootstrap = None
+    try:
+        if daemon.peer_source is not None and tp_rank == pp_rank == 0:
+            bootstrap = daemon.peer_source.bootstrap(
+                resolving_view(server_args), daemon.publication_id
+            )
+        daemon.serve()
+    finally:
+        if bootstrap is not None:
+            bootstrap.close()
+        if daemon.peer_source is not None:
+            daemon.peer_source.close()
+            daemon.peer_source = None
 
 
 def spawn_weight_cache_daemon(
