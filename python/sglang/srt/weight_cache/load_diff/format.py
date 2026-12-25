@@ -579,7 +579,9 @@ class StorageTable(msgspec.Struct):
     problems: List[str] = []
 
 
-def _unsupported(tensor: torch.Tensor, device: torch.device) -> Optional[str]:
+def _unsupported(
+    tensor: torch.Tensor, device: torch.device, *, allow_meta: bool = False
+) -> Optional[str]:
     if tensor.layout != torch.strided:
         return f"a {tensor.layout} tensor"
     if tensor.is_quantized or tensor.is_nested:
@@ -587,17 +589,18 @@ def _unsupported(tensor: torch.Tensor, device: torch.device) -> Optional[str]:
     if tensor.is_conj() or tensor.is_neg():
         return "a conjugate or negative view"
     if tensor.device.type == "meta":
-        return "a tensor still on the meta device"
+        return None if allow_meta else "a tensor still on the meta device"
     if tensor.device != device and tensor.device.type != "cpu":
         return f"a tensor on {tensor.device}, not on the model's {device}"
     return None
 
 
 def build_storage_table(
-    places: Dict[tuple, torch.Tensor], device: torch.device
+    places: Dict[tuple, torch.Tensor], device: torch.device, *, allow_meta: bool = False
 ) -> StorageTable:
     """The storages and views of the tensors at ``places`` (path -> tensor, in
-    walk order) on ``device`` or the CPU."""
+    walk order) on ``device`` or the CPU. Only layout inspection accepts meta
+    storages, which have identity but no physical address."""
     table = StorageTable()
     first: Dict[int, Tuple[tuple, torch.Tensor]] = {}
     for path, tensor in places.items():
@@ -608,12 +611,12 @@ def build_storage_table(
     span_path: Dict[tuple, tuple] = {}
     span_of: Dict[int, tuple] = {}
     for key, (path, tensor) in first.items():
-        why = _unsupported(tensor, device)
+        why = _unsupported(tensor, device, allow_meta=allow_meta)
         if why is not None:
             table.problems.append(f"{path_str(path)}: {why}")
             continue
         storage = tensor.untyped_storage()
-        if storage.nbytes() == 0:
+        if tensor.is_meta or storage.nbytes() == 0:
             span = (str(storage.device), -1, storage._cdata)
         else:
             span = (str(storage.device), storage.data_ptr(), storage.nbytes())
@@ -650,7 +653,11 @@ def build_storage_table(
         outer, shift = owner[span_of[key]]
         if outer not in sid_of:
             storage = spans[outer]
-            where = "model" if storage.device == device else "cpu"
+            where = (
+                "model"
+                if storage.device == device or storage.device.type == "meta"
+                else "cpu"
+            )
             whole = torch.empty(0, dtype=torch.uint8, device=storage.device)
             whole.set_(storage)
             sid_of[outer] = len(table.storages)
