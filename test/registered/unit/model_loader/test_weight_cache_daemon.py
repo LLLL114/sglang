@@ -1,6 +1,7 @@
-"""Check collective configuration before the weight daemon creates groups."""
+"""Check daemon initialization and the private-to-published weight lifecycle."""
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -54,6 +55,49 @@ class TestDaemonInit(CustomTestCase):
             init.assert_called_once()
             self.assertFalse(parallel_state._ENABLE_CUSTOM_ALL_REDUCE)
             self.assertTrue(parallel_state._ENABLE_TORCH_SYMM_MEM_ALL_REDUCE)
+
+    def test_private_weights_have_one_publication(self):
+        spec = SimpleNamespace(
+            quant_method="", expert_placement="", digest=lambda include_rank: "spec"
+        )
+        with (
+            get_context().override_server_args(
+                weight_cache_transport="torch_ipc"
+            ) as args,
+            mock.patch.object(
+                daemon.current_platform, "get_device_uuid", return_value="gpu0"
+            ),
+            mock.patch.object(torch.distributed, "is_initialized", return_value=False),
+            mock.patch(
+                "sglang.srt.weight_cache.config._expert_placement", return_value=""
+            ),
+        ):
+            cache = daemon.WeightCacheDaemon(args, gpu_id=0, tp_rank=0, pp_rank=0)
+            cache.transport_backend = SimpleNamespace(name="torch_ipc")
+            with self.assertRaisesRegex(RuntimeError, "before IPC export"):
+                cache.reshard(ep_size=2)
+            with (
+                mock.patch.object(
+                    cache, "_load_weights", return_value=(spec, 123)
+                ) as load,
+                mock.patch.object(cache, "_export_weights") as export,
+            ):
+                cache.load_weights()
+                export.assert_not_called()
+                with self.assertRaisesRegex(
+                    RuntimeError, "Export weights before serving"
+                ):
+                    cache.serve()
+                with self.assertRaisesRegex(RuntimeError, "already loaded"):
+                    cache.load_weights()
+                load.assert_called_once()
+                cache.export_weights()
+                self.assertTrue(cache.publication_id)
+                with self.assertRaisesRegex(RuntimeError, "before IPC export"):
+                    cache.reshard(ep_size=2)
+                with self.assertRaisesRegex(RuntimeError, "No private weights"):
+                    cache.export_weights()
+                export.assert_called_once_with(123, "")
 
 
 if __name__ == "__main__":

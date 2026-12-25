@@ -198,6 +198,8 @@ class WeightCacheDaemon:
     """
 
     publication_id: Optional[str] = None
+    _load_started = False
+    _private_load = None
 
     def __init__(
         self,
@@ -302,11 +304,51 @@ class WeightCacheDaemon:
 
     def load(self):
         """Full loading pipeline: disk → TP shard → quantize → export IPC handles."""
+        self.load_weights()
+        self.export_weights()
+
+    def load_weights(self):
+        """Load private weights without publishing any IPC handles."""
+        if self._load_started:
+            raise RuntimeError("Weights already loaded or load attempted")
+        self._load_started = True
+        self._private_load = self._load_weights()
+
+    def reshard(
+        self,
+        ep_size: int | None = None,
+        *,
+        pp_size: int | None = None,
+        mode: str = "rollback",
+    ):
+        """Collectively repartition private weights on the same daemon ranks.
+
+        Call on every rank between load_weights() and export_weights().
+        Unspecified sizes keep their previous values. TP is inferred from
+        world size / PP, so the same GPU processes keep their global ranks.
+
+        This requires single-node CUDA torch_ipc, static unquantized MoE
+        placement and Mooncake in-place support. "rollback" retains the source until
+        all ranks agree to commit. "streaming" retires each layer after its
+        transfer fence and requires a restart on failure. Both require a
+        restart for lost ranks or unresolved transport operations.
+        """
+        if self._private_load is None:
+            raise RuntimeError("Reshard requires private weights before IPC export")
+        if self.transport_name != TORCH_IPC_BACKEND or not torch.cuda.is_available():
+            raise ValueError("In-place reshard requires CUDA and torch_ipc")
+        from .inplace.daemon import reshard
+
+        return reshard(self, ep_size, pp_size=pp_size, mode=mode)
+
+    def export_weights(self):
+        """Publish the current private layout exactly once."""
         from .config import check_export_placement
 
-        # A raw loader can run its own collectives. Only the local export is
-        # safe to catch and report to the other owners.
-        spec, memory_before_load = self._load_weights()
+        if self._private_load is None:
+            raise RuntimeError("No private weights to export")
+        spec, memory_before_load = self._private_load
+        self._private_load = None
         try:
             check_export_placement(spec)
             self._export_weights(memory_before_load, spec.quant_method)
@@ -322,7 +364,7 @@ class WeightCacheDaemon:
         # A fresh leader nonce distinguishes successive exports of one spec.
         self.publication_id = self._sync_publication(message)[0].payload.hex()
 
-    def _load_weights(self):
+    def _prepare_load(self, *, world=None):
         # Zero-copy IPC weight sharing requires a platform whose tensors can be
         # exported through multiprocessing reduction: CUDA-alike platforms
         # (CUDA / ROCm) via _share_cuda_, and NPU via native torch_npu reduction.
@@ -345,17 +387,16 @@ class WeightCacheDaemon:
             self._assert_ipc_compatible_allocator()
         current_platform.set_device(current_platform.get_device(self.gpu_id))
         # Pick the transport before loading, so an unusable one fails fast.
-        self.transport_backend = create_daemon_transport_backend(
-            self.transport_name, self.gpu_id
-        )
+        if self.transport_backend is None:
+            self.transport_backend = create_daemon_transport_backend(
+                self.transport_name, self.gpu_id
+            )
 
         # Reduce thread contention during multi-process loading
         torch.set_num_threads(1)
 
         # Lazy imports to avoid circular dependencies and speed up startup
-        from sglang.srt.configs.device_config import DeviceConfig
         from sglang.srt.configs.model_config import ModelConfig
-        from sglang.srt.model_loader.loader import get_model_loader
 
         server_args = self.server_args
         publish(
@@ -411,6 +452,8 @@ class WeightCacheDaemon:
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.
+        if world is not None:
+            get_parallel().override_permanently(world_group=world)
         self._init_distributed(server_args, model_config)
         self._initialize_eplb_expert_location_metadata(model_config)
         # Describe the weights before loading them. Loading may mutate
@@ -445,6 +488,13 @@ class WeightCacheDaemon:
             tp_rank=self.tp_rank,
         )
 
+        return model_config, load_config, spec, memory_before_load
+
+    def _load_weights(self):
+        from sglang.srt.configs.device_config import DeviceConfig
+        from sglang.srt.model_loader.loader import get_model_loader
+
+        model_config, load_config, spec, memory_before_load = self._prepare_load()
         logger.info(
             f"[WeightCacheDaemon gpu={self.gpu_id} tp_rank={self.tp_rank}] "
             f"Loading model from disk: {self.model_path}"
@@ -664,6 +714,8 @@ class WeightCacheDaemon:
 
     def serve(self):
         """Block and serve IPC handles over Unix socket."""
+        if self.publication_id is None:
+            raise RuntimeError("Export weights before serving IPC handles")
         # Do NOT unlink an existing socket here: stale-file cleanup is the launch
         # path's job (cleanup_stale_daemon_files refuses to remove a socket whose
         # .ready still points at a live PID). A leftover live socket makes bind()
