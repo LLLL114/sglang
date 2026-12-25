@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import defaultdict
 from collections.abc import Sequence
 from math import prod
 from typing import Any
@@ -53,17 +52,20 @@ def decode_layout(payload, sources):
             peer.tp,
         ):
             raise ValueError("layout does not belong to the published peer")
-        registered = {t.address: t.nbytes for t in peer.tensors if t.is_param}
+        registered = {t.address: t for t in peer.tensors if t.is_param}
         starts = sorted(registered)
         for region in layout.regions:
             i = bisect_right(starts, region.address) - 1
             if (
                 i < 0
-                or region.address + region.nbytes > starts[i] + registered[starts[i]]
+                or region.address + region.nbytes
+                > starts[i] + registered[starts[i]].nbytes
             ):
                 raise ValueError(
                     f"peer region outside published parameter: {region.name}"
                 )
+            if region.dtype != registered[starts[i]].dtype:
+                raise ValueError(f"peer parameter dtype mismatch: {region.name}")
     return layouts
 
 
@@ -169,8 +171,8 @@ def _compile(shards, names, spec, replicas, identity, side):
                 descriptors[v.name] = mc.TensorDescriptor(
                     tensor_id=v.name,
                     global_shape=v.shape,
-                    dtype="bfloat16",
-                    itemsize=2,
+                    dtype=v.dtype,
+                    itemsize=v.itemsize,
                     shard_dims=() if tp == 1 or v.split is None else (v.split,),
                     parallel_axes=tuple(axes),
                     layout_fingerprint="sglang:row-major",
@@ -192,10 +194,10 @@ def _compile(shards, names, spec, replicas, identity, side):
                     worker_id=shard.uuid,
                     endpoint=shard.endpoint,
                     device="cuda",
-                    itemsize=2,
+                    itemsize=v.itemsize,
                     local_shape=v.local,
                     strides_bytes=tuple(
-                        2 * prod(v.local[i + 1 :]) for i in range(len(v.local))
+                        v.itemsize * prod(v.local[i + 1 :]) for i in range(len(v.local))
                     ),
                     storage_address=v.storage,
                     storage_nbytes=v.capacity,
@@ -239,7 +241,7 @@ def _inventory(shards, spec):
     tensors = {}
     for shard in shards:
         for v in shard.regions:
-            key = (v.shape, v.split, v.replicas)
+            key = (v.shape, v.split, v.dtype, v.replicas)
             if (
                 v.replicas < 1
                 or spec.tp_size % v.replicas
@@ -264,14 +266,30 @@ def plan(source, target, source_spec, target_spec, publication):
         raise ValueError("reshard source and target devices overlap")
     if src.keys() != dst.keys():
         raise ValueError("reshard tensor inventories differ")
-    groups = defaultdict(set)
-    for name, (shape, split, replicas) in src.items():
-        if dst[name][:2] != (shape, split):
+    # A row split in grouped MoE weights can lower to one read per
+    # (expert, hidden row, source shard). Keep each plan within Mooncake's
+    # existing budget, including when different PP stages own the weights.
+    limit = mc.PlanningLimits().max_total_lowered_segments
+    groups = {}
+    for name, (shape, split, dtype, replicas) in src.items():
+        if dst[name][:3] != (shape, split, dtype):
             raise ValueError(f"incompatible layout: {name}")
-        groups[replicas, dst[name][2]].add(name)
+        key = replicas, dst[name][3]
+        segments = (
+            1
+            if split is None
+            else prod(shape[:split]) * (source_spec.tp_size // replicas)
+        )
+        batches, used = groups.get(key, ([], 0))
+        if not batches or used + segments > limit:
+            batches.append(set())
+            used = 0
+        batches[-1].add(name)
+        groups[key] = batches, used + segments
     local = target_spec.pp_rank * target_spec.tp_size + target_spec.tp_rank
     prepared = []
-    for i, ((a, b), names) in enumerate(groups.items()):
+    plans = ((key, names) for key, (batches, _) in groups.items() for names in batches)
+    for i, ((a, b), names) in enumerate(plans):
         sp, sb = _compile(source, names, source_spec, a, publication, f"source:{i}")
         tp, tb = _compile(target, names, target_spec, b, publication, f"target:{i}")
         binding = tb[local]

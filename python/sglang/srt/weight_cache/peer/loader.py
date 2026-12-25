@@ -22,6 +22,24 @@ from . import mooncake
 logger = logging.getLogger(__name__)
 
 
+# Match the resolved native class, including its module. The same HF architecture
+# can also resolve to a Transformers or remote-code implementation.
+_PEER_MODELS = frozenset(
+    {
+        "sglang.srt.models.llama.LlamaForCausalLM",
+        "sglang.srt.models.mistral.MistralForCausalLM",
+        "sglang.srt.models.qwen2.Qwen2ForCausalLM",
+        "sglang.srt.models.qwen3.Qwen3ForCausalLM",
+        "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM",
+        "sglang.srt.models.qwen3_5.Qwen3_5ForConditionalGeneration",
+        "sglang.srt.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
+        "sglang.srt.models.deepseek_v2.DeepseekV2ForCausalLM",
+        "sglang.srt.models.deepseek_v2.DeepseekV3ForCausalLM",
+        "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM",
+    }
+)
+
+
 class PeerManifest(msgspec.Struct, frozen=True):
     spec: LoadSpec
     shards: tuple[mooncake.Shard, ...]
@@ -60,7 +78,10 @@ def validate_options(cfg, spec, transport):
         cfg.nnodes != 1
         or torch.version.hip
         or spec.platform not in ("cuda", "")
-        or spec.model_arch != "Qwen3ForCausalLM"
+        or spec.model_class not in _PEER_MODELS
+        or spec.enable_eplb
+        or spec.ep_num_redundant_experts
+        or spec.init_expert_location not in (None, "", "trivial")
         or spec.dtype != "torch.bfloat16"
         or spec.quant_method
         or spec.role != "target"
@@ -81,8 +102,8 @@ def validate_options(cfg, spec, transport):
         or transport != TORCH_IPC_BACKEND
     ):
         raise ValueError(
-            "peer loading requires one node per daemon group, unquantized CUDA BF16 Qwen3 dense "
-            "with TP/PP, torch_ipc and auto or safetensors format"
+            "peer loading requires one node per daemon group, an unquantized native CUDA BF16 model "
+            f"with TP/PP, EP=1, torch_ipc and auto or safetensors format (got {spec.model_class})"
         )
 
 
@@ -297,7 +318,10 @@ def load_from_source(loader, model_config, device_config, spec, token, timeout, 
         sync(message)
         try:
             if reshard:
+                from .layout import finalize_target
+
                 planner.execute(engine, prepared)
+                finalize_target(model)
             else:
                 mooncake.copy_shard(engine, source, state)
             torch.cuda.synchronize()
@@ -317,3 +341,10 @@ def load_from_source(loader, model_config, device_config, spec, token, timeout, 
         for address, _ in reversed(ranges):
             engine.unregister_memory(address)
     return model, state
+
+
+@torch.no_grad()
+def rebuild_runtime_state(model):
+    """Rebuild model-specific state after transfer or IPC rebinding."""
+    if (rebuild := getattr(model, "rebuild_peer_state", None)) is not None:
+        rebuild()

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contracts for checkpoint-free dense weight reshard."""
+"""CPU contracts for checkpoint-free peer weight resharding."""
 
 import ctypes
 import importlib.util
@@ -12,7 +12,7 @@ import torch
 
 from sglang.srt.weight_cache import config
 from sglang.srt.weight_cache.peer import loader, mooncake, reshard
-from sglang.srt.weight_cache.peer.layout import describe
+from sglang.srt.weight_cache.peer.layout import Region, describe, finalize_target
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -369,10 +369,137 @@ class TestPeer(unittest.TestCase):
                 encoded, [msgspec.structs.replace(source, tensors=(buf,))]
             )
 
+        wrong_dtype = msgspec.structs.replace(tensors[0], dtype="float32")
+        with self.assertRaisesRegex(ValueError, "dtype mismatch"):
+            reshard.decode_layout(
+                encoded, [msgspec.structs.replace(source, tensors=(wrong_dtype,))]
+            )
+
+    def test_qwen35_gdn_matches_packed_loaders(self):
+        from sglang.srt.models import qwen3_5 as q35
+
+        # Different K/V widths catch splitting the fused convolution as a whole.
+        cfg = SimpleNamespace(
+            hidden_size=8,
+            linear_num_value_heads=4,
+            linear_num_key_heads=2,
+            linear_num_value_heads_cpu=4,
+            linear_num_key_heads_cpu=2,
+            linear_key_head_dim=4,
+            linear_value_head_dim=4,
+            linear_conv_kernel_dim=4,
+            hidden_act="silu",
+            output_gate_type=None,
+            rms_norm_eps=1e-6,
+        )
+        model = q35.Qwen3_5ForConditionalGeneration.__new__(
+            q35.Qwen3_5ForConditionalGeneration
+        )
+        torch.nn.Module.__init__(model)
+        with (
+            patch.object(q35, "linear_attn_parallel_group", return_value="tp"),
+            patch(
+                "sglang.srt.layers.linear._resolve_linear_group",
+                return_value=SimpleNamespace(rank_in_group=1, world_size=2),
+            ),
+        ):
+            model.gdn = q35.Qwen3_5GatedDeltaNet(cfg, layer_id=0)
+        conv = model.gdn.conv1d.weight
+        full = torch.arange(32 * 4, dtype=conv.dtype).reshape(32, 1, 4)
+        conv.weight_loader(conv, full)
+        regions = {v.name: v for v in describe(model)}
+        for part, width, rows in zip("qkv", (8, 8, 16), full.split([8, 8, 16])):
+            region = regions[f"gdn.conv1d.{part}.weight"]
+            self.assertEqual(region.origin, (width // 2, 0, 0))
+            offset = region.offset // conv.element_size()
+            actual = conv.flatten().narrow(0, offset, region.nbytes // region.itemsize)
+            torch.testing.assert_close(actual, rows.chunk(2)[1].flatten())
+        self.assertEqual(regions["gdn.A_log"].origin, (2,))
+        self.assertEqual(regions["gdn.in_proj_z.weight"].origin, (8, 0))
+        self.assertEqual(regions["gdn.in_proj_a.weight"].origin, (2, 0))
+
+    def test_gemma_cache_is_rebuilt_from_received_weight(self):
+        from sglang.srt.layers.layernorm import GemmaRMSNorm
+
+        model = native_layer(1, 0, "qkv")
+        model.norm = GemmaRMSNorm(4).to(torch.bfloat16)
+        model.norm.weight.data.copy_(torch.arange(4))
+        regions = describe(model)
+        self.assertIn("norm.weight", {r.name for r in regions})
+        finalize_target(model)
+        torch.testing.assert_close(model.norm.gemma_weight, model.norm.weight + 1)
+
+    @unittest.skipUnless(HAS_RESHARD, "requires mooncake.reshard.weight")
+    def test_grouped_experts_and_mixed_precision(self):
+        # Gate and up share one storage per expert, split inside each projection.
+        weights = {
+            "experts": torch.arange(96, dtype=torch.bfloat16).view(2, 2, 8, 3),
+            "A_log": torch.arange(8, dtype=torch.float32),
+            "tid2eid": torch.arange(12, dtype=torch.int32).view(6, 2),
+        }
+        splits = {"experts": 2, "A_log": 0, "tid2eid": None}
+
+        def regions(state, rank):
+            for name, t in state.items():
+                dim = splits[name]
+                offset = [0] * t.ndim
+                if dim is not None:
+                    offset[dim] = rank * t.shape[dim]
+                yield Region(
+                    name,
+                    tuple(weights[name].shape),
+                    tuple(offset),
+                    tuple(t.shape),
+                    dim,
+                    1,
+                    t.data_ptr(),
+                    t.nbytes,
+                    0,
+                    str(t.dtype).removeprefix("torch."),
+                )
+
+        source = (reshard.LayoutShard("s", "host:1", 0, 0, tuple(regions(weights, 0))),)
+        expected = [
+            {
+                k: v if splits[k] is None else v.chunk(2, dim=splits[k])[rank]
+                for k, v in weights.items()
+            }
+            for rank in range(2)
+        ]
+        states = [
+            {k: torch.empty(v.shape, dtype=v.dtype) for k, v in ref.items()}
+            for ref in expected
+        ]
+        target = tuple(
+            reshard.LayoutShard(
+                f"t{rank}", "host:2", 0, rank, tuple(regions(state, rank))
+            )
+            for rank, state in enumerate(states)
+        )
+        for rank, state in enumerate(states):
+            # Four expert/projection rows consume the first plan's budget.
+            with patch(
+                "mooncake.reshard.weight.PlanningLimits",
+                return_value=SimpleNamespace(max_total_lowered_segments=4),
+            ):
+                prepared = reshard.plan(source, target, spec(1), spec(2, rank), "v")
+            self.assertEqual(len(prepared), 2)
+            reshard.execute(HostCopy(), prepared)
+            for k, t in state.items():
+                self.assertTrue(torch.equal(t, expected[rank][k]), k)
+        bad = msgspec.structs.replace(source[0].regions[-1], dtype="float32")
+        altered = msgspec.structs.replace(
+            source[0], regions=(*source[0].regions[:-1], bad)
+        )
+        with self.assertRaisesRegex(ValueError, "incompatible layout: tid2eid"):
+            reshard.plan((altered,), target, spec(1), spec(2), "v")
+
     def test_unknown_weight(self):
         model = native_layer(1, 0, "qkv")
         model.extra = torch.nn.Parameter(torch.empty(2))
-        with self.assertRaisesRegex(ValueError, "uncovered weight: extra"):
+        with self.assertRaisesRegex(
+            ValueError, "layout does not cover complete tensor: extra"
+        ):
             describe(model)
 
     def test_padding_and_alias(self):

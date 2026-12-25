@@ -286,6 +286,10 @@ class WeightCacheModelLoader(BaseModelLoader):
         # replaced via IPC mapping, these views still point to the old
         # meta storage. We must recreate them from the now-valid tensors.
         self._rebuild_stale_views(model)
+        if cache_data.get("config", {}).get("weight_files", "").startswith("peer:"):
+            from .peer.loader import rebuild_runtime_state
+
+            rebuild_runtime_state(model)
 
         # With torch_ipc the model points into the daemon's GPU memory via CUDA
         # IPC. If the daemon dies, those pointers dangle, so watch it and fail
