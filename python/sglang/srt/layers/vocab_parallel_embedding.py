@@ -42,6 +42,7 @@ from sglang.srt.utils.async_probe import maybe_detect_oob
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
+    from sglang.srt.weight_sharding import WeightLayoutBuilder
 
 DEFAULT_VOCAB_PADDING_SIZE = 64
 
@@ -231,6 +232,53 @@ class VocabParallelEmbedding(torch.nn.Module):
     # Attached by quant methods for a quantized ParallelLMHead; see
     # LinearBase.scheme.
     scheme = None
+
+    def describe_weight_shards(self, builder: "WeightLayoutBuilder", path: str) -> None:
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        if path == "lm_head" and getattr(
+            getattr(builder.model, "config", None), "tie_word_embeddings", False
+        ):
+            path = "model.embed_tokens"
+        name = f"{path}.weight" if path else "weight"
+        if (
+            type(self) not in (VocabParallelEmbedding, ParallelLMHead)
+            or type(self.quant_method) is not UnquantizedEmbeddingMethod
+        ):
+            raise WeightManifestError(f"unsupported vocabulary layout: {name}")
+        if self.num_embeddings != self.org_vocab_size:
+            raise WeightManifestError(
+                "added LoRA vocabulary is unsupported for reshard"
+            )
+        builder.check_shape(
+            self.weight, (self.num_embeddings_per_partition, self.embedding_dim)
+        )
+        indices = self.shard_indices
+        rows = indices.num_org_elements
+        rank, size = get_group_rank_size(self.tp_group)
+        partition = WeightPartition(rank=rank, size=size, dim=0)
+        builder.declare(
+            self.weight,
+            name,
+            global_shape=(self.org_vocab_size, self.embedding_dim),
+            partition=partition,
+        )
+        if rows:
+            builder.region(
+                self.weight,
+                name,
+                global_shape=(self.org_vocab_size, self.embedding_dim),
+                global_offset=(indices.org_vocab_start_index, 0),
+                local_shape=(rows, self.embedding_dim),
+                partition=partition,
+            )
+        row_bytes = self.embedding_dim * self.weight.element_size()
+        builder.initialize(
+            self.weight,
+            byte_offset=rows * row_bytes,
+            nbytes=(self.num_embeddings_per_partition - rows) * row_bytes,
+        )
 
     def __init__(
         self,

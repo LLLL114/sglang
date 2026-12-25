@@ -15,7 +15,7 @@
 
 import logging
 from functools import lru_cache
-from typing import Optional, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -46,6 +46,9 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
+
+if TYPE_CHECKING:
+    from sglang.srt.weight_sharding import WeightLayoutBuilder
 
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
@@ -454,6 +457,13 @@ class RMSNorm(BaseFusedOp):
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+
+    def describe_weight_shards(self, builder: "WeightLayoutBuilder", path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError
+
+        if type(self) is not RMSNorm:
+            raise WeightManifestError(f"unsupported norm layout: {path}")
+        builder.replicated(self.weight, f"{path}.weight" if path else "weight")
 
     def __init__(
         self,

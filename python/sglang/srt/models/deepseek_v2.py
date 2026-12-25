@@ -606,6 +606,18 @@ def routes_with_fp32_correction_bias(config) -> bool:
 
 
 class MoEGate(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError
+
+        if type(self) is not MoEGate:
+            raise WeightManifestError(f"unsupported gate layout: {path}")
+        prefix = path + "." if path else ""
+        builder.replicated(self.weight, prefix + "weight")
+        if self.e_score_correction_bias is not None:
+            builder.replicated(
+                self.e_score_correction_bias, prefix + "e_score_correction_bias"
+            )
+
     def __init__(
         self,
         config,
@@ -2445,6 +2457,23 @@ class DeepseekV2AttentionMLA(
 ):
     # ModelRunner gathers full-head Q weights for --dcp-replicate-q-proj.
     supports_dcp_replicated_q_proj = True
+
+    def describe_weight_shards(self, builder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError
+
+        if (
+            type(self) is not DeepseekV2AttentionMLA
+            or self.q_lora_rank is not None
+            or self.use_dsa
+        ):
+            raise WeightManifestError("unsupported MLA layout")
+        prefix = path + "." if path else ""
+        builder.derived(
+            *(
+                prefix + attr
+                for attr in ("w_kc", "w_vc", "w_scale", "use_deep_gemm_bmm")
+            )
+        )
 
     def __init__(
         self,
