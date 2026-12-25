@@ -295,6 +295,9 @@ def plan(source, target, source_spec, target_spec, publication):
         binding = tb[local]
         if not binding.fragments:
             continue
+        # A batch may only cover some PP stages. Mooncake accepts bindings
+        # only for participants that own fragments in this placement.
+        sb = tuple(source_binding for source_binding in sb if source_binding.fragments)
         logical = mc.plan_placement_transfer_to_local_target(
             sp, tp, target_participant_id=binding.participant_id
         )

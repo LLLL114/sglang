@@ -535,6 +535,42 @@ class TestPeer(unittest.TestCase):
                     self.assertTrue(torch.equal(m.proj.weight, ref.proj.weight))
 
     @unittest.skipUnless(HAS_RESHARD, "requires mooncake.reshard.weight")
+    def test_batch_skips_empty_source_pp_stages(self):
+        # PP2 -> PP1, one layer per batch. Each batch has just one source owner.
+        src = torch.tensor([1, 2], dtype=torch.bfloat16)
+        dst = torch.zeros_like(src)
+
+        def region(t, i):
+            return Region(
+                f"layer{i}",
+                (1,),
+                (0,),
+                (1,),
+                None,
+                1,
+                t.data_ptr(),
+                t.nbytes,
+                i * t.element_size(),
+            )
+
+        source = tuple(
+            reshard.LayoutShard(f"s{i}", f"host:{i + 1}", i, 0, (region(src, i),))
+            for i in range(2)
+        )
+        target = (
+            reshard.LayoutShard("t", "host:3", 0, 0, (region(dst, 0), region(dst, 1))),
+        )
+        src_spec = spec(1)
+        src_spec.pp_size = 2
+        with patch(
+            "mooncake.reshard.weight.PlanningLimits",
+            return_value=SimpleNamespace(max_total_lowered_segments=1),
+        ):
+            prepared = reshard.plan(source, target, src_spec, spec(1), "v")
+        reshard.execute(HostCopy(), prepared)
+        self.assertTrue(torch.equal(dst, src))
+
+    @unittest.skipUnless(HAS_RESHARD, "requires mooncake.reshard.weight")
     def test_invalid_layout_before_io(self):
         models = [native_layer(1, 0, "qkv"), native_layer(1, 0, "qkv")]
         source = shards(models[:1], "src")
