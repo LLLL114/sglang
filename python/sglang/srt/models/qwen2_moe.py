@@ -369,6 +369,11 @@ def _smallm_router_topk_output(block, hidden_states):
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        gate = getattr(self, "shared_expert_gate", None)
+        if type(gate) is torch.nn.Linear:
+            builder.replicated(gate.weight, path + ".shared_expert_gate.weight")
+
     def __init__(
         self,
         layer_id: int,

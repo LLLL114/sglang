@@ -271,6 +271,11 @@ class WeightLayoutBuilder:
         self._view_index = set()
         self._initialization_index = set()
         self._declarations = {}
+        self._declared_children = set()
+
+    def claim_child(self, module):
+        """The parent has declared this child using its custom loader semantics."""
+        self._declared_children.add(id(module))
 
     def _parameter_names(self, tensor):
         names = self._names.get(_layout_storage_key(tensor))
@@ -534,6 +539,8 @@ def describe_weight_shards(
     """
     builder = WeightLayoutBuilder(model, allow_meta=allow_meta)
     for path, module in model.named_modules():
-        if isinstance(module, SupportsWeightSharding):
+        if id(module) not in builder._declared_children and isinstance(
+            module, SupportsWeightSharding
+        ):
             module.describe_weight_shards(builder, path)
     return builder.build()

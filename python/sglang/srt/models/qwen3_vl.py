@@ -331,6 +331,12 @@ class Qwen3_VisionMLP(nn.Module):
 
 
 class Qwen3VLVisionPatchEmbed(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        if type(self.proj) is Conv3dLayer:
+            builder.replicated(self.proj.weight, path + ".proj.weight")
+            if self.proj.bias is not None:
+                builder.replicated(self.proj.bias, path + ".proj.bias")
+
     def __init__(self, config, disable_linear: bool = False) -> None:
         super().__init__()
         self.patch_size = config.patch_size
@@ -364,6 +370,13 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
 
 
 class Qwen3_VisionBlock(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        for name in ("norm1", "norm2"):
+            norm = getattr(self, name)
+            if type(norm) is nn.LayerNorm:
+                for attr, p in norm.named_parameters(recurse=False):
+                    builder.replicated(p, f"{path}.{name}.{attr}")
+
     def __init__(
         self,
         dim: int,
@@ -439,6 +452,11 @@ class Qwen3_VisionBlock(nn.Module):
 
 
 class Qwen3VLMoeVisionPatchMerger(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        if type(self.norm) is nn.LayerNorm:
+            for attr, p in self.norm.named_parameters(recurse=False):
+                builder.replicated(p, f"{path}.norm.{attr}")
+
     def __init__(
         self,
         dim: int,

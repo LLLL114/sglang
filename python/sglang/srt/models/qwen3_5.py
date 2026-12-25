@@ -373,6 +373,73 @@ if _is_npu:
 
 
 class Qwen3_5GatedDeltaNet(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        rank, size = self.attn_tp_rank, self.attn_tp_size
+        if (
+            self.num_k_heads % size
+            or self.num_v_heads % size
+            or self._fused_in_proj_weight is not None
+        ):
+            raise WeightManifestError(f"unsupported GDN packing: {path}")
+        part = WeightPartition(rank=rank, size=size, dim=0)
+        dims = (self.key_dim, self.key_dim, self.value_dim)
+        # The custom conv loader slices Q, K and V separately along channels.
+        conv = self.conv1d
+        conv._check_sharding(ColumnParallelLinear)
+        builder.check_shape(conv.weight, (sum(dims) // size, 1, self.conv_kernel_size))
+        start = 0
+        for suffix, rows in zip("qkv", dims, strict=True):
+            local = rows // size
+            builder.region(
+                conv.weight,
+                f"{path}.conv1d.{suffix}.weight",
+                global_shape=(rows, 1, self.conv_kernel_size),
+                global_offset=(rank * local, 0, 0),
+                local_shape=(local, 1, self.conv_kernel_size),
+                byte_offset=start * self.conv_kernel_size * conv.weight.element_size(),
+                partition=part,
+            )
+            start += local
+        builder.claim_child(conv)
+        for proj, labels, widths in (
+            (self.in_proj_qkvz, "qkvz", (*dims, self.value_dim)),
+            (self.in_proj_ba, "ba", (self.num_v_heads, self.num_v_heads)),
+        ):
+            proj._check_sharding(MergedColumnParallelLinear)
+            if tuple(proj.output_sizes) != widths or proj.bias is not None:
+                raise WeightManifestError(f"unsupported GDN projection: {path}")
+            proj._describe_output_segments(
+                builder,
+                [
+                    (
+                        path + ".in_proj_" + label,
+                        width,
+                        rank * (width // size),
+                        width // size,
+                        part,
+                    )
+                    for label, width in zip(labels, widths, strict=True)
+                ],
+            )
+            builder.claim_child(proj)
+        for name in ("dt_bias", "A_log"):
+            tensor = getattr(self, name)
+            if getattr(self.attn, name) is not tensor:
+                raise WeightManifestError(f"untied GDN state: {path}.{name}")
+            builder.check_shape(tensor, (self.num_v_heads // size,))
+            builder.region(
+                tensor,
+                path + "." + name,
+                global_shape=(self.num_v_heads,),
+                global_offset=(rank * (self.num_v_heads // size),),
+                partition=part,
+            )
+        if type(self.norm) is not RMSNormGated:
+            raise WeightManifestError(f"unsupported GDN norm: {path}")
+        builder.replicated(self.norm.weight, path + ".norm.weight")
+
     def __init__(
         self,
         config: Qwen3_5TextConfig,

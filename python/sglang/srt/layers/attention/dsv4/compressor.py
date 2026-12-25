@@ -38,6 +38,10 @@ if TYPE_CHECKING:
 
 
 class Compressor(BaseFusedOp):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        builder.check_shape(self.ape, (self.ratio, self.coff * self.head_dim))
+        builder.replicated(self.ape, path + ".ape")
+
     def __init__(
         self,
         config: DeepSeekV4Config,

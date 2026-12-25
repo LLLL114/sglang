@@ -2461,11 +2461,7 @@ class DeepseekV2AttentionMLA(
     def describe_weight_shards(self, builder, path: str) -> None:
         from sglang.srt.weight_sharding import WeightManifestError
 
-        if (
-            type(self) is not DeepseekV2AttentionMLA
-            or self.q_lora_rank is not None
-            or self.use_dsa
-        ):
+        if type(self) is not DeepseekV2AttentionMLA or self.use_dsa:
             raise WeightManifestError("unsupported MLA layout")
         prefix = path + "." if path else ""
         builder.derived(
@@ -3839,6 +3835,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     # for quark model load
     packed_modules_mapping = {}
     model_cls = DeepseekV2Model
+
+    def rebuild_peer_state(self) -> None:
+        # BF16 MLA derives w_kc and w_vc from the newly bound kv_b_proj.
+        self.post_load_weights()
 
     def __init__(
         self,

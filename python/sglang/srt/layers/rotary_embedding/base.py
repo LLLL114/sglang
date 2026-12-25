@@ -100,7 +100,7 @@ class RotaryEmbedding(BaseFusedOp):
 
         # Constructor-generated caches do not depend on checkpoint bytes.
         for name, _ in self.named_buffers(remove_duplicate=False):
-            if name not in ("cos_sin_cache", "inv_freq"):
+            if name not in ("cos_sin_cache", "inv_freq", "axis_map"):
                 raise WeightManifestError(f"unsupported rotary buffer: {path}.{name}")
             builder.local_buffer(f"{path}.{name}" if path else name)
 

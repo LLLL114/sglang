@@ -1295,6 +1295,11 @@ class LayerNorm(BaseFusedOp):
 class GemmaRMSNorm(BaseFusedOp):
     supports_non_attn_tp_allreduce = True
 
+    def describe_weight_shards(self, builder, path: str) -> None:
+        builder.replicated(self.weight, path + ".weight")
+        # Rebuilt from the received weight by refresh_gemma_weight.
+        builder.local_buffer(path + ".gemma_weight")
+
     def __init__(
         self,
         hidden_size: int,

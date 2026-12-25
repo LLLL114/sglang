@@ -37,6 +37,9 @@ _is_xpu = is_xpu()
 
 
 class HashTopK(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        builder.replicated(self.tid2eid, path + ".tid2eid")
+
     def __init__(
         self,
         topk,

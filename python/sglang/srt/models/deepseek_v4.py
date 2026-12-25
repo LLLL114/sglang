@@ -1478,6 +1478,20 @@ class MqaAttentionBase(nn.Module):
 class MQALayer(MqaAttentionBase):
     is_dsv41: bool = False
 
+    def describe_weight_shards(self, builder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError
+
+        if self.is_dsv41 or self.wo_a_fp8 or self.use_mega_attention:
+            raise WeightManifestError(f"unsupported V4 attention packing: {path}")
+        if self.n_groups % self.attn_tp_size or self.n_heads % self.attn_tp_size:
+            raise WeightManifestError(
+                "V4 attention heads and output groups must divide TP evenly"
+            )
+        # The parameter holds all heads. The kernel's local slice is a cache.
+        builder.check_shape(self.attn_sink, (self.n_heads,))
+        builder.replicated(self.attn_sink, path + ".attn_sink")
+        builder.local_buffer(path + ".freqs_cis")
+
     def __init__(
         self,
         config: DeepSeekV4Config,
@@ -3404,6 +3418,12 @@ class MQALayer(MqaAttentionBase):
 
 
 class DeepseekV4DecoderLayerBase(nn.Module):
+    def describe_weight_shards(self, builder, path: str) -> None:
+        for block in ("attn", "ffn"):
+            for suffix in ("fn", "base", "scale"):
+                key = f"hc_{block}_{suffix}"
+                builder.replicated(getattr(self, key), f"{path}.{key}")
+
     def __init__(
         self,
         config: DeepSeekV4Config,
@@ -4117,6 +4137,11 @@ class DeepseekV4Model(nn.Module):
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     lora_bounded_replay = False
     engram_kv_stream = None
+
+    def describe_weight_shards(self, builder, path: str) -> None:
+        for key in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
+            if getattr(self, key) is not None:
+                builder.replicated(getattr(self, key), f"{path}.{key}")
 
     def __init__(
         self,
@@ -5664,6 +5689,20 @@ class DeepseekV4ForCausalLM(
             else:
                 attn.wo_a.weight_scale_inv.data = raw_scale.contiguous()
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
+
+    def rebuild_peer_state(self) -> None:
+        # The native source already permuted APE. Restore this flag and
+        # references to the mapped RoPE buffer before refreshing local caches.
+        for i in range(self.model.start_layer, self.model.end_layer):
+            attn = self.model.layers[i].self_attn
+            if attn.compress_ratio in (4, 128):
+                attn.compressor.ape_converted = True
+                attn.compressor.freqs_cis = attn.freqs_cis
+            if attn.compress_ratio == 4:
+                attn.indexer.freqs_cis = attn.freqs_cis
+                attn.indexer.compressor.ape_converted = True
+                attn.indexer.compressor.freqs_cis = attn.freqs_cis
+        self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.wo_a_fp8:
