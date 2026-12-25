@@ -19,7 +19,9 @@ from .format import (
 )
 
 
-def _localize(walk: Walk, device: torch.device) -> List[str]:
+def _localize(
+    walk: Walk, device: torch.device, *, allow_meta: bool = False
+) -> List[str]:
     """Every place of a process-local tensor becomes a process-local place,
     also one the walk took for an ordinary tensor (another reference to it).
     Returns the problems: such a tensor registered, on another device, or not
@@ -40,7 +42,11 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
     kinds: Dict[tuple, tuple] = {}  # a process-local storage -> (path, dtype, shape)
     extents: List[tuple] = []  # (device, start, end, key, path) of each with bytes
     for path, tensor in walk.local.items():
-        if tensor.device.type != "cpu" and tensor.device != device:
+        if (
+            tensor.device.type != "cpu"
+            and tensor.device != device
+            and not (allow_meta and tensor.is_meta)
+        ):
             problems.append(
                 f"{path_str(path)}: a process-local tensor on {tensor.device}"
             )
@@ -57,6 +63,7 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
                     f"{path_str(path)}: a process-local tensor that is not the "
                     "whole of its storage"
                 )
+        if whole.nbytes() and not tensor.is_meta:  # meta allocations have no address
             start, end = whole.data_ptr(), whole.data_ptr() + whole.nbytes()
             overlap = next(
                 (
@@ -79,13 +86,13 @@ def _localize(walk: Walk, device: torch.device) -> List[str]:
                 f"the one at {path_str(first[0])} with another dtype or shape"
             )
     for path, tensor in walk.tensors.items():
-        if tensor.device.type == "meta":
+        if tensor.is_meta and not allow_meta:
             continue
         # Its whole storage would be sent, even for an empty view or another
         # storage object over some of the scratch's bytes.
         whole = tensor.untyped_storage()
         shared = kinds.get(_local_key(tensor), (None,))[0]
-        if shared is None and whole.nbytes():
+        if shared is None and whole.nbytes() and not tensor.is_meta:
             start, end = whole.data_ptr(), whole.data_ptr() + whole.nbytes()
             shared = next(
                 (

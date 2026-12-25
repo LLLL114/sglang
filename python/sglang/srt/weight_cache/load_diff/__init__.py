@@ -18,12 +18,15 @@ from .exporter import export
 from .format import SnapshotError
 from .installer import _install as _install
 from .installer import install
+from .layout import TensorLayout, describe
 from .verify import _verify_install as _verify_install
 
 __all__ = [
     "Baseline",
     "SnapshotError",
+    "TensorLayout",
     "check_install",
+    "describe",
     "export",
     "install",
     "record_construction",
