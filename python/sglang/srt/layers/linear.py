@@ -52,6 +52,7 @@ if TYPE_CHECKING:
         QuantizationConfig,
         QuantizeMethodBase,
     )
+    from sglang.srt.weight_sharding import WeightLayoutBuilder
 
 _is_hip = is_hip()
 _disable_hip_linear_quant = _is_hip and envs.SGLANG_ROCM_DISABLE_LINEARQUANT.get()
@@ -245,6 +246,51 @@ class LinearBase(torch.nn.Module):
     _accepts_prequantized_fp4: bool = False
     tp_group: GroupCoordinator | _LogicalGroup | _ReplicatedGroup | None = None
 
+    def _check_sharding(self, expected_type):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.weight_sharding import WeightManifestError
+
+        if (
+            type(self) is not expected_type
+            or type(self.quant_method) is not UnquantizedLinearMethod
+            or getattr(self, "small_m_rowmajor", False) is not False
+            or getattr(self, "small_m_fp8_weight", None) is not None
+            or getattr(self, "small_m_tiled_weight", None) is not None
+        ):
+            raise WeightManifestError(
+                f"unsupported linear layout: {type(self).__name__}"
+            )
+
+    def _describe_output_segments(self, builder: WeightLayoutBuilder, segments):
+        """Each segment also declares its effective partition and replicas."""
+        local_rows = sum(segment[3] for segment in segments)
+        builder.check_shape(self.weight, (local_rows, self.input_size))
+        if self.bias is not None:
+            builder.check_shape(self.bias, (local_rows,))
+        cursor = 0
+        for name, total, start, rows, partition in segments:
+            prefix = name + "." if name else ""
+            builder.region(
+                self.weight,
+                prefix + "weight",
+                global_shape=(total, self.input_size),
+                global_offset=(start, 0),
+                local_shape=(rows, self.input_size),
+                byte_offset=cursor * self.input_size * self.weight.element_size(),
+                partition=partition,
+            )
+            if self.bias is not None:
+                builder.region(
+                    self.bias,
+                    prefix + "bias",
+                    global_shape=(total,),
+                    global_offset=(start,),
+                    local_shape=(rows,),
+                    byte_offset=cursor * self.bias.element_size(),
+                    partition=partition,
+                )
+            cursor += rows
+
     def __init__(
         self,
         input_size: int,
@@ -305,6 +351,15 @@ class ReplicatedLinear(LinearBase):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
     """
+
+    def describe_weight_shards(self, builder: WeightLayoutBuilder, path: str) -> None:
+        self._check_sharding(ReplicatedLinear)
+        builder.check_shape(self.weight, (self.output_size, self.input_size))
+        prefix = path + "." if path else ""
+        builder.replicated(self.weight, prefix + "weight")
+        if self.bias is not None:
+            builder.check_shape(self.bias, (self.output_size,))
+            builder.replicated(self.bias, prefix + "bias")
 
     def __init__(
         self,
@@ -422,6 +477,27 @@ class ColumnParallelLinear(LinearBase):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
     """
+
+    def describe_weight_shards(self, builder: WeightLayoutBuilder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        self._check_sharding(ColumnParallelLinear)
+        rank, size = get_group_rank_size(self.tp_group)
+        rows, rem = divmod(self.output_size, size)
+        if rem:
+            raise WeightManifestError(f"uneven column partition: {path}")
+        self._describe_output_segments(
+            builder,
+            [
+                (
+                    path,
+                    self.output_size,
+                    rank * rows,
+                    rows,
+                    WeightPartition(rank=rank, size=size, dim=0),
+                )
+            ],
+        )
 
     def __init__(
         self,
@@ -677,6 +753,30 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
     """
+
+    def describe_weight_shards(self, builder: WeightLayoutBuilder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        self._check_sharding(MergedColumnParallelLinear)
+        parent, sep, leaf = path.rpartition(".")
+        if leaf != "gate_up_proj" or len(self.output_sizes) != 2:
+            raise WeightManifestError(f"unsupported fused projection: {path}")
+        rank, size = get_group_rank_size(self.tp_group)
+        if any(n % size for n in self.output_sizes):
+            raise WeightManifestError("invalid merged-column segments")
+        self._describe_output_segments(
+            builder,
+            [
+                (
+                    parent + sep + name,
+                    n,
+                    rank * (n // size),
+                    n // size,
+                    WeightPartition(rank=rank, size=size, dim=0),
+                )
+                for name, n in zip(("gate_proj", "up_proj"), self.output_sizes)
+            ],
+        )
 
     def __init__(
         self,
@@ -1110,6 +1210,49 @@ class QKVParallelLinear(ColumnParallelLinear):
         prefix: The name of the layer in the state dict, including all parents
                         (e.g. model.layers.0.qkv_proj)
     """
+
+    def describe_weight_shards(self, builder: WeightLayoutBuilder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        self._check_sharding(QKVParallelLinear)
+        parent, sep, leaf = path.rpartition(".")
+        rank, size = get_group_rank_size(self.tp_group)
+        kv_rank, kv_size = get_group_rank_size(self.kv_tp_group)
+        replicas = self.num_kv_head_replicas
+        if replicas <= 0 or kv_size % replicas:
+            raise WeightManifestError(f"invalid KV replicas: {path}")
+        query = WeightPartition(rank=rank, size=size, dim=0)
+        kv = WeightPartition(
+            rank=kv_rank // replicas, size=kv_size // replicas, dim=0, replicas=replicas
+        )
+        # Keep distinct projections in one module from sharing a logical ID.
+        prefix = parent + sep if leaf == "qkv_proj" else path + "." if path else ""
+        self._describe_output_segments(
+            builder,
+            [
+                (
+                    prefix + "q_proj",
+                    self.total_num_heads * self.head_size,
+                    rank * self.q_proj_shard_size,
+                    self.q_proj_shard_size,
+                    query,
+                ),
+                (
+                    prefix + "k_proj",
+                    self.total_num_kv_heads * self.head_size,
+                    kv.rank * self.kv_proj_shard_size,
+                    self.kv_proj_shard_size,
+                    kv,
+                ),
+                (
+                    prefix + "v_proj",
+                    self.total_num_kv_heads * self.v_head_size,
+                    kv.rank * self.v_proj_shard_size,
+                    self.v_proj_shard_size,
+                    kv,
+                ),
+            ],
+        )
 
     def __init__(
         self,
@@ -1579,6 +1722,27 @@ class RowParallelLinear(LinearBase):
         parallel_group: Select TP, attention TP, or an unsharded weight partition.
                         Reduction and allocation policies remain independent.
     """
+
+    def describe_weight_shards(self, builder: WeightLayoutBuilder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        self._check_sharding(RowParallelLinear)
+        prefix = path + "." if path else ""
+        rank, size = get_group_rank_size(self.tp_group)
+        if self.input_size % size:
+            raise WeightManifestError(f"uneven row partition: {path}")
+        cols = self.input_size // size
+        builder.check_shape(self.weight, (self.output_size, cols))
+        builder.region(
+            self.weight,
+            prefix + "weight",
+            global_shape=(self.output_size, self.input_size),
+            global_offset=(0, rank * cols),
+            partition=WeightPartition(rank=rank, size=size, dim=1),
+        )
+        if self.bias is not None:
+            builder.check_shape(self.bias, (self.output_size,))
+            builder.replicated(self.bias, prefix + "bias")
 
     def __init__(
         self,

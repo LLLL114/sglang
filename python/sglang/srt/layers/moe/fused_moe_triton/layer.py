@@ -6,7 +6,7 @@ import inspect
 import logging
 from enum import Enum
 from functools import cached_property
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import UninitializedParameter
@@ -99,6 +99,9 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
+
+if TYPE_CHECKING:
+    from sglang.srt.weight_sharding import WeightLayoutBuilder
 
 _is_hip = is_hip()
 _is_sail = is_sail()
@@ -437,6 +440,83 @@ class FusedMoE(torch.nn.Module):
     scheme = None
 
     _skip_aiter_moe_shuffle: bool = False
+
+    def describe_weight_shards(self, builder: "WeightLayoutBuilder", path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError, WeightPartition
+
+        method = self.quant_method
+        if (
+            type(self) is not FusedMoE
+            or type(method) is not UnquantizedFusedMoEMethod
+            or not method.runner.runner_backend.is_triton()
+            or method.use_flashinfer_trtllm_moe
+            or method.use_deep_gemm
+            or method.with_bias
+            or getattr(method, "load_up_proj_weight_first", False)
+            or method.w13_swiglu_interleaved
+            or self.num_fused_shared_experts
+            or self._expert_storage_rank != self.moe_ep_rank
+        ):
+            raise WeightManifestError(
+                f"unsupported MoE layout: {path}; use the triton backend without EPLB, "
+                "shared-expert fusion or SGLANG_OPT_FUSE_SWIGLU_INTERLEAVED"
+            )
+        metadata = get_global_expert_location_metadata()
+        if metadata is not None:
+            count = self._num_global_routed
+            layer_id = self.layer_id
+            if (
+                metadata.num_physical_experts != count
+                or metadata.num_logical_experts != count
+                or not 0 <= layer_id < metadata.num_layers
+                or not torch.equal(
+                    metadata.physical_to_logical_map_cpu[layer_id],
+                    torch.arange(
+                        count,
+                        dtype=metadata.physical_to_logical_map_cpu.dtype,
+                        device="cpu",
+                    ),
+                )
+            ):
+                raise WeightManifestError(
+                    f"unsupported expert mapping: {path}; require a complete identity "
+                    "mapping without redundant or reordered experts"
+                )
+        local_experts = self.num_local_experts
+        intermediate = self.intermediate_size_per_partition
+        hidden = self.hidden_size
+        builder.check_shape(self.w13_weight, (local_experts, 2 * intermediate, hidden))
+        builder.check_shape(self.w2_weight, (local_experts, hidden, intermediate))
+        total_intermediate = intermediate * self.moe_tp_size
+        start = intermediate * self.moe_tp_rank
+        first = self._expert_storage_rank * self._num_local_routed
+        for slot in range(local_experts):
+            expert = first + slot
+            if self._map_global_expert_id_to_local_expert_id(expert) != slot:
+                raise WeightManifestError(
+                    f"unexpected expert ownership: {path}: {expert}"
+                )
+        # Both fused parameters are expert-major. The gate/up axis stays
+        # inside each expert, and the intermediate axis is split by MoE TP.
+        count = self._num_global_routed
+        partition = WeightPartition(
+            kind="expert", rank=self.moe_tp_rank, size=self.moe_tp_size, dim=2
+        )
+        builder.region(
+            self.w13_weight,
+            (path + "." if path else "") + "w13_weight.grouped",
+            global_shape=(count, 2, total_intermediate, hidden),
+            global_offset=(first, 0, start, 0),
+            local_shape=(local_experts, 2, intermediate, hidden),
+            partition=partition,
+        )
+        builder.region(
+            self.w2_weight,
+            (path + "." if path else "") + "w2_weight.grouped",
+            global_shape=(count, hidden, total_intermediate),
+            global_offset=(first, 0, start),
+            partition=partition,
+        )
 
     def __init__(
         self,

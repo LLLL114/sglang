@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.attention.rope import (
         FusedSetKVBufferArg,  # For type check-only
     )
+    from sglang.srt.weight_sharding import WeightLayoutBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,15 @@ class RotaryEmbedding(BaseFusedOp):
 
     # (source cos_sin_cache, cast copy) memo for cos_sin_cache_as().
     _cos_sin_cache_cast: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def describe_weight_shards(self, builder: WeightLayoutBuilder, path: str) -> None:
+        from sglang.srt.weight_sharding import WeightManifestError
+
+        # Constructor-generated caches do not depend on checkpoint bytes.
+        for name, _ in self.named_buffers(remove_duplicate=False):
+            if name not in ("cos_sin_cache", "inv_freq"):
+                raise WeightManifestError(f"unsupported rotary buffer: {path}.{name}")
+            builder.local_buffer(f"{path}.{name}" if path else name)
 
     def __init__(
         self,
